@@ -1,0 +1,161 @@
+name: 构建私有项目（Debug）
+
+# 借用公开仓库的 4 核 runner 为私有仓库功能分支运行单元测试并打包签名版 Debug APK：
+#   - 仓库内不存放源码，不上传公开 Artifact
+#   - 产物直接发布回私有仓库 WeType-Swipe 的 Pre-release（tag: debug-<branch>），绝不覆盖正式版 latest
+on:
+  repository_dispatch:
+    types: [build-debug]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "私有仓库的提交 SHA（留空则取默认分支最新提交）"
+        required: false
+      branch:
+        description: "来源分支名（用于生成 debug pre-release 标识）"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-private-debug-${{ github.event.client_payload.branch || inputs.branch || 'manual' }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+      PRIVATE_REPO: luqijun9/WeType-Swipe
+      SIGNING_STORE_FILE: ${{ github.workspace }}/signing.jks
+      SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+      SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+      SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+      EXPECTED_CERT_SHA256: 41437ff3d27aac4527f0853254d13566bf38123847fa0039a126d45842673a3b
+
+    steps:
+      - name: 解析目标提交与分支
+        shell: bash
+        env:
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha }}
+          PAYLOAD_BRANCH: ${{ github.event.client_payload.branch }}
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          target="${PAYLOAD_SHA:-${INPUT_SHA:-}}"
+          if [[ -n "$target" ]]; then
+            if [[ ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid commit sha: $target" >&2
+              exit 1
+            fi
+          fi
+          branch="${PAYLOAD_BRANCH:-${INPUT_BRANCH:-manual}}"
+          safe_branch="$(printf '%s' "$branch" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')"
+          test -n "$safe_branch"
+          echo "TARGET_SHA=$target" >> "$GITHUB_ENV"
+          echo "TARGET_BRANCH=$branch" >> "$GITHUB_ENV"
+          echo "SAFE_BRANCH=$safe_branch" >> "$GITHUB_ENV"
+
+      - name: 检出私有仓库
+        uses: actions/checkout@v4
+        with:
+          repository: luqijun9/WeType-Swipe
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ env.TARGET_SHA }}
+          fetch-depth: 0
+
+      - name: 配置 Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 恢复永久签名证书
+        shell: bash
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY_BASE64"
+          test -n "$SIGNING_STORE_PASSWORD"
+          test -n "$SIGNING_KEY_ALIAS"
+          test -n "$SIGNING_KEY_PASSWORD"
+          printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$SIGNING_STORE_FILE"
+
+      - name: 运行单元测试并编译 Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 不跑 lint（见私有仓库 app/build.gradle.kts 的 lint 说明），也不跑 clean
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
+
+      - name: 校验签名并整理附件
+        shell: bash
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          short_sha="$(git rev-parse --short=7 "$head_sha")"
+          count="$(git rev-list --count "$head_sha")"
+          version="$(sed -n 's/^VERSION_NAME=//p' gradle.properties | tr -d '\r')"
+          commit_msg="$(git log -1 --pretty=%s "$head_sha")"
+
+          mkdir -p out
+          apk="out/wetype-debug.apk"
+          sums="out/wetype-debug-SHA256SUMS.txt"
+
+          cp app/build/outputs/apk/debug/wetype-debug.apk "$apk"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          verification="$($apksigner verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$verification"
+          normalized="$(printf '%s' "$verification" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          case "$normalized" in
+            *"$EXPECTED_CERT_SHA256"*) ;;
+            *) echo "Unexpected signing certificate" >&2; exit 1 ;;
+          esac
+
+          (
+            cd out
+            sha256sum "$(basename "$apk")" > "$(basename "$sums")"
+          )
+
+          notes="debug-notes.md"
+          {
+            echo "## 功能分支 Debug 测试构建"
+            echo
+            echo "- 分支：\`${TARGET_BRANCH}\`"
+            echo "- 提交：\`${short_sha}\`（r${count}）— ${commit_msg}"
+            echo "- 版本：\`v${version}-r${count}\`"
+            echo "- 签名：与正式版一致（可直接覆盖安装不丢配置）"
+            echo "- 单元测试：\`testDebugUnitTest\` 已通过"
+          } > "$notes"
+
+          {
+            echo "DEBUG_TAG=debug-${SAFE_BRANCH}"
+            echo "DEBUG_TITLE=Debug: ${TARGET_BRANCH} (r${count} / ${short_sha})"
+            echo "DEBUG_COMMIT=$head_sha"
+            echo "DEBUG_NOTES=$notes"
+          } >> "$GITHUB_ENV"
+
+      - name: 发布 Debug Pre-release 到私有仓库
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(out/*)
+          if gh release view "$DEBUG_TAG" -R "$PRIVATE_REPO" >/dev/null 2>&1; then
+            gh release upload "$DEBUG_TAG" "${files[@]}" -R "$PRIVATE_REPO" --clobber
+            gh release edit "$DEBUG_TAG" -R "$PRIVATE_REPO"               --target "$DEBUG_COMMIT"               --title "$DEBUG_TITLE"               --notes-file "$DEBUG_NOTES"               --prerelease               --latest=false
+          else
+            gh release create "$DEBUG_TAG" "${files[@]}" -R "$PRIVATE_REPO"               --target "$DEBUG_COMMIT"               --title "$DEBUG_TITLE"               --notes-file "$DEBUG_NOTES"               --prerelease               --latest=false
+          fi
+
+      - name: 清理签名文件
+        if: always()
+        shell: bash
+        run: rm -f "$SIGNING_STORE_FILE"
