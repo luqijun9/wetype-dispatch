@@ -73,12 +73,14 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: 配置 Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: 安装固定 NDK 与 CMake
         shell: bash
-        run: sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
+        run: |
+          set -euo pipefail
+          sdkmanager="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          { yes || true; } | "$sdkmanager" --licenses >/dev/null
+          "$sdkmanager" --install "ndk;26.1.10909125" "cmake;3.22.1"
 
       - name: 配置固定 Rust 工具链
         uses: dtolnay/rust-toolchain@master
