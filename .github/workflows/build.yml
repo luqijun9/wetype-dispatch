@@ -67,30 +67,6 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: 安装固定 NDK 与 CMake
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdkmanager="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          test -x "$sdkmanager"
-          { yes || true; } | "$sdkmanager" --licenses >/dev/null
-          "$sdkmanager" --install "ndk;26.1.10909125" "cmake;3.22.1"
-
-      - name: 配置固定 Rust 工具链
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          targets: aarch64-linux-android
-
-      - name: 配置 Rust 缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/doubao
-
-      - name: 安装固定 cargo-ndk
-        shell: bash
-        run: cargo install cargo-ndk --version 4.1.2 --locked
-
       - name: 配置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
 
@@ -195,10 +171,7 @@ jobs:
         run: |
           set -euo pipefail
           # 不跑 lint（见私有仓库 app/build.gradle.kts 的 lint 说明），也不跑 clean（runner 是全新虚拟机）
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          export CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
-          cargo test --locked --manifest-path rust/doubao/Cargo.toml
+          # 豆包语音 .so 已预编译归档在私有仓库 app/src/main/jniLibs/arm64-v8a/，无需再起 Rust/NDK 环境。
           ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleRelease assembleEncryptedRelease
 
       - name: 校验签名并整理附件
