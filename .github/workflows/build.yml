@@ -67,6 +67,28 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: 配置 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装固定 NDK 与 CMake
+        shell: bash
+        run: sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: 配置固定 Rust 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android
+
+      - name: 配置 Rust 缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/doubao
+
+      - name: 安装固定 cargo-ndk
+        shell: bash
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
       - name: 配置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
 
@@ -171,7 +193,11 @@ jobs:
         run: |
           set -euo pipefail
           # 不跑 lint（见私有仓库 app/build.gradle.kts 的 lint 说明），也不跑 clean（runner 是全新虚拟机）
-          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleRelease
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          export CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          cargo test --locked --manifest-path rust/doubao/Cargo.toml
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleRelease assembleEncryptedRelease
 
       - name: 校验签名并整理附件
         shell: bash
@@ -179,24 +205,26 @@ jobs:
           set -euo pipefail
           mkdir -p out
           apk="out/WeType_Swipe_LSPosed_v${VERSION}_${TAG}.apk"
-          source="out/WeType_Swipe_LSPosed_v${VERSION}_${TAG}_source.zip"
+          encrypted_apk="out/WeType_Swipe_LSPosed_v${VERSION}_${TAG}_encrypted.apk"
           sums="out/WeType_Swipe_v${VERSION}_${TAG}_SHA256SUMS.txt"
 
           cp app/build/outputs/apk/release/app-release.apk "$apk"
+          cp app/build/outputs/apk/encryptedRelease/app-encryptedRelease.apk "$encrypted_apk"
           apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
           test -x "$apksigner"
-          verification="$($apksigner verify --verbose --print-certs "$apk")"
-          printf '%s\n' "$verification"
-          normalized="$(printf '%s' "$verification" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
-          case "$normalized" in
-            *"$EXPECTED_CERT_SHA256"*) ;;
-            *) echo "Unexpected signing certificate" >&2; exit 1 ;;
-          esac
+          for target_apk in "$apk" "$encrypted_apk"; do
+            verification="$($apksigner verify --verbose --print-certs "$target_apk")"
+            printf '%s\n' "$verification"
+            normalized="$(printf '%s' "$verification" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+            case "$normalized" in
+              *"$EXPECTED_CERT_SHA256"*) ;;
+              *) echo "Unexpected signing certificate in $target_apk" >&2; exit 1 ;;
+            esac
+          done
 
-          git archive --format=zip --prefix="WeType-Swipe-${TAG}/" "$RELEASE_COMMIT" -o "$source"
           (
             cd out
-            sha256sum "$(basename "$apk")" "$(basename "$source")" > "$(basename "$sums")"
+            sha256sum "$(basename "$apk")" "$(basename "$encrypted_apk")" > "$(basename "$sums")"
           )
           test -s "$sums"
 
