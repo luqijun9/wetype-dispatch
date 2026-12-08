@@ -1,7 +1,7 @@
 name: 构建私有项目
 
 # 本仓库只承担"借用公开仓库的 4 核 runner"这一个职责：
-#   - 仓库内不存放任何源码，也不上传任何构建产物
+#   - 仓库内不存放任何源码，也不留存任何明文构建产物
 #   - 唯一的自动触发器是 repository_dispatch，只能由仓库所有者侧派发，
 #     外部无法通过 PR / fork 触发，因此 Secrets 不会被第三方代码读取
 on:
@@ -20,24 +20,23 @@ concurrency:
   group: build-private
   cancel-in-progress: false
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      # 只在私有仓库上有写权限的令牌：拉源码、建 Release 都通过它完成
-      GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
-      PRIVATE_REPO: luqijun9/WeType-Swipe
-      SIGNING_STORE_FILE: ${{ github.workspace }}/signing.jks
-      SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
-      SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
-      SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-      EXPECTED_CERT_SHA256: 41437ff3d27aac4527f0853254d13566bf38123847fa0039a126d45842673a3b
+env:
+  PRIVATE_REPO: luqijun9/WeType-Swipe
+  EXPECTED_CERT_SHA256: 41437ff3d27aac4527f0853254d13566bf38123847fa0039a126d45842673a3b
 
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
     steps:
-      - name: 解析目标提交
+      - name: 解析并锁定目标提交
+        id: resolve
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
           PAYLOAD_SHA: ${{ github.event.client_payload.sha }}
           PAYLOAD_BEFORE: ${{ github.event.client_payload.before }}
           INPUT_SHA: ${{ inputs.sha }}
@@ -49,16 +48,27 @@ jobs:
               echo "Invalid commit sha: $target" >&2
               exit 1
             fi
+          else
+            target="$(gh api "repos/${PRIVATE_REPO}/commits/main" --jq .sha)"
+            if [[ ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Failed to resolve main HEAD sha: $target" >&2
+              exit 1
+            fi
           fi
-          echo "TARGET_SHA=$target" >> "$GITHUB_ENV"
-          echo "BASE_SHA=${PAYLOAD_BEFORE:-}" >> "$GITHUB_ENV"
+          echo "target_sha=$target" >> "$GITHUB_OUTPUT"
+          echo "base_sha=${PAYLOAD_BEFORE:-}" >> "$GITHUB_OUTPUT"
 
+  test:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
       - name: 检出私有仓库
         uses: actions/checkout@v4
         with:
           repository: luqijun9/WeType-Swipe
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ env.TARGET_SHA }}
+          ref: ${{ needs.resolve.outputs.target_sha }}
           fetch-depth: 0
 
       - name: 配置 Java
@@ -70,10 +80,200 @@ jobs:
       - name: 配置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
 
+      - name: 运行单元测试
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest
+
+  build-release:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SIGNING_STORE_FILE: ${{ github.workspace }}/signing.jks
+      SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+      SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+      SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+      ARTIFACT_ENC_KEY: "${{ secrets.SIGNING_STORE_PASSWORD }}:${{ github.run_id }}:${{ github.run_attempt }}"
+    steps:
+      - name: 检出私有仓库
+        uses: actions/checkout@v4
+        with:
+          repository: luqijun9/WeType-Swipe
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.resolve.outputs.target_sha }}
+          fetch-depth: 0
+
+      - name: 配置 Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 恢复永久签名证书
+        shell: bash
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY_BASE64"
+          test -n "$SIGNING_STORE_PASSWORD"
+          test -n "$SIGNING_KEY_ALIAS"
+          test -n "$SIGNING_KEY_PASSWORD"
+          printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$SIGNING_STORE_FILE"
+
+      - name: 编译普通正式版
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: 校验签名并加密中转产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -f "$apk"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          verification="$($apksigner verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$verification"
+          normalized="$(printf '%s' "$verification" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          case "$normalized" in
+            *"$EXPECTED_CERT_SHA256"*) ;;
+            *) echo "Unexpected signing certificate in $apk" >&2; exit 1 ;;
+          esac
+
+          mkdir -p enc-out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+            -pass env:ARTIFACT_ENC_KEY \
+            -in "$apk" \
+            -out "enc-out/app-release.apk.enc"
+
+      - name: 上传加密中转产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apk-enc
+          path: enc-out/app-release.apk.enc
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: 清理敏感临时文件
+        if: always()
+        shell: bash
+        run: rm -rf "$SIGNING_STORE_FILE" enc-out
+
+  build-encrypted:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SIGNING_STORE_FILE: ${{ github.workspace }}/signing.jks
+      SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+      SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+      SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+      ARTIFACT_ENC_KEY: "${{ secrets.SIGNING_STORE_PASSWORD }}:${{ github.run_id }}:${{ github.run_attempt }}"
+    steps:
+      - name: 检出私有仓库
+        uses: actions/checkout@v4
+        with:
+          repository: luqijun9/WeType-Swipe
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.resolve.outputs.target_sha }}
+          fetch-depth: 0
+
+      - name: 配置 Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 恢复永久签名证书
+        shell: bash
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY_BASE64"
+          test -n "$SIGNING_STORE_PASSWORD"
+          test -n "$SIGNING_KEY_ALIAS"
+          test -n "$SIGNING_KEY_PASSWORD"
+          printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$SIGNING_STORE_FILE"
+
+      - name: 编译加密正式版
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --stacktrace assembleEncryptedRelease
+
+      - name: 校验签名并加密中转产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/encryptedRelease/app-encryptedRelease.apk"
+          test -f "$apk"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          verification="$($apksigner verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$verification"
+          normalized="$(printf '%s' "$verification" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          case "$normalized" in
+            *"$EXPECTED_CERT_SHA256"*) ;;
+            *) echo "Unexpected signing certificate in $apk" >&2; exit 1 ;;
+          esac
+
+          mkdir -p enc-out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+            -pass env:ARTIFACT_ENC_KEY \
+            -in "$apk" \
+            -out "enc-out/app-encryptedRelease.apk.enc"
+
+      - name: 上传加密中转产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-release-apk-enc
+          path: enc-out/app-encryptedRelease.apk.enc
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: 清理敏感临时文件
+        if: always()
+        shell: bash
+        run: rm -rf "$SIGNING_STORE_FILE" enc-out
+
+  publish:
+    needs: [resolve, test, build-release, build-encrypted]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+      ARTIFACT_ENC_KEY: "${{ secrets.SIGNING_STORE_PASSWORD }}:${{ github.run_id }}:${{ github.run_attempt }}"
+    steps:
+      - name: 检出私有仓库
+        uses: actions/checkout@v4
+        with:
+          repository: luqijun9/WeType-Swipe
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ needs.resolve.outputs.target_sha }}
+          fetch-depth: 0
+
+      - name: 配置 Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: 计算发布标识与提交范围
         shell: bash
         env:
-          BEFORE_SHA: ${{ env.BASE_SHA }}
+          BEFORE_SHA: ${{ needs.resolve.outputs.base_sha }}
         run: |
           set -euo pipefail
 
@@ -154,27 +354,19 @@ jobs:
             echo "RELEASE_TITLE=v${version} (${tag})"
           } >> "$GITHUB_ENV"
 
-      - name: 恢复并检查永久签名证书
-        shell: bash
-        env:
-          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
-        run: |
-          set -euo pipefail
-          test -n "$SIGNING_KEY_BASE64"
-          test -n "$SIGNING_STORE_PASSWORD"
-          test -n "$SIGNING_KEY_ALIAS"
-          test -n "$SIGNING_KEY_PASSWORD"
-          printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$SIGNING_STORE_FILE"
+      - name: 下载普通正式版加密产物
+        uses: actions/download-artifact@v4
+        with:
+          name: release-apk-enc
+          path: enc-in
 
-      - name: 测试并编译正式版
-        shell: bash
-        run: |
-          set -euo pipefail
-          # 不跑 lint（见私有仓库 app/build.gradle.kts 的 lint 说明），也不跑 clean（runner 是全新虚拟机）
-          # 豆包语音 .so 已预编译归档在私有仓库 app/src/main/jniLibs/arm64-v8a/，无需再起 Rust/NDK 环境。
-          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleRelease assembleEncryptedRelease
+      - name: 下载加密正式版加密产物
+        uses: actions/download-artifact@v4
+        with:
+          name: encrypted-release-apk-enc
+          path: enc-in
 
-      - name: 校验签名并整理附件
+      - name: 解密、复检签名并生成校验文件
         shell: bash
         run: |
           set -euo pipefail
@@ -183,8 +375,15 @@ jobs:
           encrypted_apk="out/WeType_Swipe_LSPosed_v${VERSION}_${TAG}_encrypted.apk"
           sums="out/WeType_Swipe_v${VERSION}_${TAG}_SHA256SUMS.txt"
 
-          cp app/build/outputs/apk/release/app-release.apk "$apk"
-          cp app/build/outputs/apk/encryptedRelease/app-encryptedRelease.apk "$encrypted_apk"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -pass env:ARTIFACT_ENC_KEY \
+            -in "enc-in/app-release.apk.enc" \
+            -out "$apk"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -pass env:ARTIFACT_ENC_KEY \
+            -in "enc-in/app-encryptedRelease.apk.enc" \
+            -out "$encrypted_apk"
+
           apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
           test -x "$apksigner"
           for target_apk in "$apk" "$encrypted_apk"; do
@@ -223,7 +422,27 @@ jobs:
               --latest
           fi
 
-      - name: 清理签名文件
+      - name: 清理临时解密文件
         if: always()
         shell: bash
-        run: rm -f "$SIGNING_STORE_FILE"
+        run: rm -rf enc-in out
+
+  cleanup:
+    needs: [build-release, build-encrypted, publish]
+    if: always() && (needs.build-release.result == 'success' || needs.build-encrypted.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: 删除本次构建的加密中转产物
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '.artifacts[].id' || true)"
+          for id in $ids; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}"
+            echo "Deleted artifact id=$id"
+          done
