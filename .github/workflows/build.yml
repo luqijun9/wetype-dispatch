@@ -371,9 +371,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          apk="out/WeType_Swipe_LSPosed_v${VERSION}_${TAG}.apk"
-          encrypted_apk="out/WeType_Swipe_LSPosed_v${VERSION}_${TAG}_encrypted.apk"
-          sums="out/WeType_Swipe_v${VERSION}_${TAG}_SHA256SUMS.txt"
+          apk="out/WeType_Buff_v${VERSION}_${TAG}.apk"
+          encrypted_apk="out/WeType_Buff_v${VERSION}_${TAG}_public.apk"
+          sums="out/WeType_Buff_v${VERSION}_${TAG}_SHA256SUMS.txt"
 
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
             -pass env:ARTIFACT_ENC_KEY \
