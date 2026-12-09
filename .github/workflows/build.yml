@@ -23,6 +23,7 @@ concurrency:
 env:
   PRIVATE_REPO: luqijun9/WeType-Swipe
   EXPECTED_CERT_SHA256: 41437ff3d27aac4527f0853254d13566bf38123847fa0039a126d45842673a3b
+  CI_GRADLE_JVMARGS: "-Xms2g -Xmx8g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
 
 jobs:
   resolve:
@@ -79,12 +80,16 @@ jobs:
 
       - name: 配置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
+        with:
+          # 避坑注释：wetype-dispatch 自身 commit 未变时 setup-gradle 命中精确 key 不会回写主缓存，
+          # 默认 cache-cleanup: on-success 会额外拉起一次 Gradle JVM 跑 noop 清理白耗 14~19s。
+          cache-cleanup: never
 
       - name: 运行单元测试
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon --stacktrace testDebugUnitTest
+          ./gradlew --no-daemon --stacktrace "-Dorg.gradle.jvmargs=${CI_GRADLE_JVMARGS}" testDebugUnitTest
 
   build-release:
     needs: resolve
@@ -113,6 +118,10 @@ jobs:
 
       - name: 配置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
+        with:
+          # 避坑注释：wetype-dispatch 自身 commit 未变时 setup-gradle 命中精确 key 不会回写主缓存，
+          # 默认 cache-cleanup: on-success 会额外拉起一次 Gradle JVM 跑 noop 清理白耗 14~19s。
+          cache-cleanup: never
 
       - name: 恢复永久签名证书
         shell: bash
@@ -130,7 +139,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon --stacktrace assembleRelease
+          ./gradlew --no-daemon --stacktrace "-Dorg.gradle.jvmargs=${CI_GRADLE_JVMARGS}" assembleRelease
 
       - name: 校验签名并加密中转产物
         shell: bash
@@ -194,6 +203,10 @@ jobs:
 
       - name: 配置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
+        with:
+          # 避坑注释：wetype-dispatch 自身 commit 未变时 setup-gradle 命中精确 key 不会回写主缓存，
+          # 默认 cache-cleanup: on-success 会额外拉起一次 Gradle JVM 跑 noop 清理白耗 14~19s。
+          cache-cleanup: never
 
       - name: 恢复永久签名证书
         shell: bash
@@ -211,7 +224,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon --stacktrace assembleEncryptedRelease
+          ./gradlew --no-daemon --stacktrace "-Dorg.gradle.jvmargs=${CI_GRADLE_JVMARGS}" assembleEncryptedRelease
 
       - name: 校验签名并加密中转产物
         shell: bash
@@ -354,22 +367,19 @@ jobs:
             echo "RELEASE_TITLE=v${version} (${tag})"
           } >> "$GITHUB_ENV"
 
-      - name: 下载普通正式版加密产物
+      - name: 并行下载加密中转产物
         uses: actions/download-artifact@v4
         with:
-          name: release-apk-enc
+          pattern: "*-apk-enc"
           path: enc-in
-
-      - name: 下载加密正式版加密产物
-        uses: actions/download-artifact@v4
-        with:
-          name: encrypted-release-apk-enc
-          path: enc-in
+          merge-multiple: true
 
       - name: 解密、复检签名并生成校验文件
         shell: bash
         run: |
           set -euo pipefail
+          test -f "enc-in/app-release.apk.enc"
+          test -f "enc-in/app-encryptedRelease.apk.enc"
           mkdir -p out
           apk="out/WeType_Buff_v${VERSION}_${TAG}.apk"
           encrypted_apk="out/WeType_Buff_v${VERSION}_${TAG}_public.apk"
