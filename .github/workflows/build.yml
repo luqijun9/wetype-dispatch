@@ -432,10 +432,85 @@ jobs:
               --latest
           fi
 
+      - name: 同步公开版至私有存储并推送通知
+        continue-on-error: true
+        shell: bash
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY: ${{ secrets.R2_ACCESS_KEY }}
+          R2_SECRET_KEY: ${{ secrets.R2_SECRET_KEY }}
+          R2_WEB_BASE_URL: ${{ secrets.R2_WEB_BASE_URL }}
+          WXC_IDENTITY_BASE64: ${{ secrets.WXC_IDENTITY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ACCOUNT_ID:-}" || -z "${R2_BUCKET:-}" || -z "${R2_ACCESS_KEY:-}" || -z "${R2_SECRET_KEY:-}" || -z "${R2_WEB_BASE_URL:-}" ]]; then
+            echo "存储或域名 Secrets 未完整配置，跳过同步"
+            exit 0
+          fi
+
+          public_name="WeType_Buff_v${VERSION}_${TAG}_public.apk"
+          public_apk="out/${public_name}"
+          test -f "$public_apk"
+
+          r2_base="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${R2_BUCKET}"
+          r2_auth="${R2_ACCESS_KEY}:${R2_SECRET_KEY}"
+
+          curl -f -s -S --retry 2 --retry-delay 2 \
+            --aws-sigv4 "aws:amz:auto:s3" \
+            --user "$r2_auth" \
+            -T "$public_apk" \
+            "${r2_base}/${public_name}"
+          echo "私有存储上传完成"
+
+          # 清理除本次以外的历史公开版，仅保留最新 1 份
+          list_xml="$(curl -f -s -S --aws-sigv4 "aws:amz:auto:s3" --user "$r2_auth" \
+            "${r2_base}?list-type=2&prefix=WeType_Buff_" || true)"
+          if [[ -n "$list_xml" ]]; then
+            old_keys="$(PUBLIC_NAME="$public_name" python3 -c 'import os,sys,xml.etree.ElementTree as ET; keep=os.environ["PUBLIC_NAME"]; root=ET.fromstring(sys.argv[1]); print("\n".join(e.text.strip() for e in root.iter() if e.tag.endswith("Key") and e.text and e.text.strip().startswith("WeType_Buff_") and e.text.strip().endswith("_public.apk") and e.text.strip()!=keep))' "$list_xml" 2>/dev/null || true)"
+            pruned=0
+            while IFS= read -r old_key; do
+              [[ -z "$old_key" ]] && continue
+              if curl -f -s -S -X DELETE --aws-sigv4 "aws:amz:auto:s3" --user "$r2_auth" "${r2_base}/${old_key}"; then
+                pruned=$((pruned + 1))
+              fi
+            done <<< "$old_keys"
+            if [[ "$pruned" -gt 0 ]]; then
+              echo "已清理历史旧包 ${pruned} 个"
+            fi
+          fi
+
+          if [[ -z "${WXC_IDENTITY_BASE64:-}" ]]; then
+            echo "通知凭证未配置，跳过推送"
+            exit 0
+          fi
+
+          state_dir="/tmp/wxc-state"
+          cli_dir="/tmp/wxc-cli"
+          trap 'rm -rf "$state_dir" "$cli_dir"' EXIT
+          mkdir -p "$state_dir" "$cli_dir"
+          printf '%s' "$WXC_IDENTITY_BASE64" | base64 --decode > "${state_dir}/identity.json"
+          chmod 600 "${state_dir}/identity.json"
+          wxc_name="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("device_name",""))' "${state_dir}/identity.json")"
+          if [[ -n "$wxc_name" ]]; then
+            printf '%s' "$wxc_name" > "${state_dir}/device-name"
+          fi
+
+          npm install --prefix "$cli_dir" --no-audit --no-fund --silent @mkdir700/wxc@0.1.0
+          wxc_bin="${cli_dir}/node_modules/.bin/wxc"
+          web_base="${R2_WEB_BASE_URL%/}"
+          payload="__NOTIFY__:APK待分享: ${public_name}|${web_base}/${public_name}"
+          if [[ -n "$wxc_name" ]]; then
+            "$wxc_bin" --state "$state_dir" --name "$wxc_name" --timeout 30 send --text "$payload"
+          else
+            "$wxc_bin" --state "$state_dir" --timeout 30 send --text "$payload"
+          fi
+          echo "远程待分享通知推送完成"
+
       - name: 清理临时解密文件
         if: always()
         shell: bash
-        run: rm -rf enc-in out
+        run: rm -rf enc-in out /tmp/wxc-state /tmp/wxc-cli
 
   cleanup:
     needs: [build-release, build-encrypted, publish]
