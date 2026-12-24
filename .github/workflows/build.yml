@@ -432,7 +432,7 @@ jobs:
               --latest
           fi
 
-      - name: 同步公开版至私有存储并推送通知
+      - name: 同步构建产物至私有存储并推送通知
         continue-on-error: true
         shell: bash
         env:
@@ -449,8 +449,11 @@ jobs:
             exit 0
           fi
 
+          release_name="WeType_Buff_v${VERSION}_${TAG}.apk"
+          release_apk="out/${release_name}"
           public_name="WeType_Buff_v${VERSION}_${TAG}_public.apk"
           public_apk="out/${public_name}"
+          test -f "$release_apk"
           test -f "$public_apk"
 
           r2_base="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${R2_BUCKET}"
@@ -461,13 +464,18 @@ jobs:
             --user "$r2_auth" \
             -T "$public_apk" \
             "${r2_base}/${public_name}"
-          echo "私有存储上传完成"
+          curl -f -s -S --retry 2 --retry-delay 2 \
+            --aws-sigv4 "aws:amz:auto:s3" \
+            --user "$r2_auth" \
+            -T "$release_apk" \
+            "${r2_base}/${release_name}"
+          echo "私有存储上传完成（公开版 + 正式版）"
 
-          # 清理除本次以外的历史公开版，仅保留最新 1 份
+          # 清理除本次以外的历史公开版与正式版，各仅保留最新 1 份
           list_xml="$(curl -f -s -S --aws-sigv4 "aws:amz:auto:s3" --user "$r2_auth" \
             "${r2_base}?list-type=2&prefix=WeType_Buff_" || true)"
           if [[ -n "$list_xml" ]]; then
-            old_keys="$(PUBLIC_NAME="$public_name" python3 -c 'import os,sys,xml.etree.ElementTree as ET; keep=os.environ["PUBLIC_NAME"]; root=ET.fromstring(sys.argv[1]); print("\n".join(e.text.strip() for e in root.iter() if e.tag.endswith("Key") and e.text and e.text.strip().startswith("WeType_Buff_") and e.text.strip().endswith("_public.apk") and e.text.strip()!=keep))' "$list_xml" 2>/dev/null || true)"
+            old_keys="$(PUBLIC_NAME="$public_name" RELEASE_NAME="$release_name" python3 -c 'import os,sys,xml.etree.ElementTree as ET; keep={os.environ["PUBLIC_NAME"], os.environ["RELEASE_NAME"]}; root=ET.fromstring(sys.argv[1]); print("\n".join(e.text.strip() for e in root.iter() if e.tag.endswith("Key") and e.text and e.text.strip().startswith("WeType_Buff_") and e.text.strip().endswith(".apk") and e.text.strip() not in keep))' "$list_xml" 2>/dev/null || true)"
             pruned=0
             while IFS= read -r old_key; do
               [[ -z "$old_key" ]] && continue
@@ -499,13 +507,14 @@ jobs:
           npm install --prefix "$cli_dir" --no-audit --no-fund --silent @mkdir700/wxc@0.1.0
           wxc_bin="${cli_dir}/node_modules/.bin/wxc"
           web_base="${R2_WEB_BASE_URL%/}"
-          payload="__NOTIFY__:APK待分享: ${public_name}|${web_base}/${public_name}"
+          # 组合推送指令（兼容旧客户端）：新客户端严格串行先落盘加密公开版激活候选栏胶囊，再静默安装普通正式版
+          payload="__NOTIFY__:APK待分享: ${public_name}|${web_base}/${public_name}|install=${web_base}/${release_name}"
           if [[ -n "$wxc_name" ]]; then
             "$wxc_bin" --state "$state_dir" --name "$wxc_name" --timeout 30 send --text "$payload"
           else
             "$wxc_bin" --state "$state_dir" --timeout 30 send --text "$payload"
           fi
-          echo "远程待分享通知推送完成"
+          echo "远程组合通知推送完成（待分享公开版 + 正式版静默安装）"
 
       - name: 清理临时解密文件
         if: always()
