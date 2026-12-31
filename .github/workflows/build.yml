@@ -231,7 +231,9 @@ jobs:
         run: |
           set -euo pipefail
           apk="app/build/outputs/apk/encryptedRelease/app-encryptedRelease.apk"
+          mapping="app/build/outputs/mapping/encryptedRelease/mapping.txt"
           test -f "$apk"
+          test -s "$mapping"
           apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
           test -x "$apksigner"
           verification="$($apksigner verify --verbose --print-certs "$apk")"
@@ -247,12 +249,19 @@ jobs:
             -pass env:ARTIFACT_ENC_KEY \
             -in "$apk" \
             -out "enc-out/app-encryptedRelease.apk.enc"
+          # mapping.txt 原文体积较大，先 gzip 压缩再加密中转，既避免在公开仓库暴露明文映射，又降低中转开销
+          gzip -c "$mapping" | openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+            -pass env:ARTIFACT_ENC_KEY \
+            -out "enc-out/app-encryptedRelease-mapping.txt.gz.enc"
+          test -s "enc-out/app-encryptedRelease-mapping.txt.gz.enc"
 
       - name: 上传加密中转产物
         uses: actions/upload-artifact@v4
         with:
           name: encrypted-release-apk-enc
-          path: enc-out/app-encryptedRelease.apk.enc
+          path: |
+            enc-out/app-encryptedRelease.apk.enc
+            enc-out/app-encryptedRelease-mapping.txt.gz.enc
           if-no-files-found: error
           retention-days: 1
 
@@ -380,9 +389,11 @@ jobs:
           set -euo pipefail
           test -f "enc-in/app-release.apk.enc"
           test -f "enc-in/app-encryptedRelease.apk.enc"
+          test -f "enc-in/app-encryptedRelease-mapping.txt.gz.enc"
           mkdir -p out
           apk="out/WeType_Buff_v${VERSION}_${TAG}.apk"
           encrypted_apk="out/WeType_Buff_v${VERSION}_${TAG}_public.apk"
+          encrypted_mapping="out/WeType_Buff_v${VERSION}_${TAG}_public_mapping.txt"
           sums="out/WeType_Buff_v${VERSION}_${TAG}_SHA256SUMS.txt"
 
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
@@ -393,6 +404,11 @@ jobs:
             -pass env:ARTIFACT_ENC_KEY \
             -in "enc-in/app-encryptedRelease.apk.enc" \
             -out "$encrypted_apk"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -pass env:ARTIFACT_ENC_KEY \
+            -in "enc-in/app-encryptedRelease-mapping.txt.gz.enc" \
+            | gzip -d > "$encrypted_mapping"
+          test -s "$encrypted_mapping"
 
           apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
           test -x "$apksigner"
@@ -408,7 +424,7 @@ jobs:
 
           (
             cd out
-            sha256sum "$(basename "$apk")" "$(basename "$encrypted_apk")" > "$(basename "$sums")"
+            sha256sum "$(basename "$apk")" "$(basename "$encrypted_apk")" "$(basename "$encrypted_mapping")" > "$(basename "$sums")"
           )
           test -s "$sums"
 
