@@ -393,7 +393,7 @@ jobs:
           mkdir -p out
           apk="out/WeType_Buff_v${VERSION}_${TAG}.apk"
           encrypted_apk="out/WeType_Buff_v${VERSION}_${TAG}_public.apk"
-          encrypted_mapping="out/WeType_Buff_v${VERSION}_${TAG}_public_mapping.txt"
+          encrypted_mapping="out/WeType_Buff_v${VERSION}_${TAG}_public_mapping.txt.gz"
           sums="out/WeType_Buff_v${VERSION}_${TAG}_SHA256SUMS.txt"
 
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
@@ -407,8 +407,9 @@ jobs:
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
             -pass env:ARTIFACT_ENC_KEY \
             -in "enc-in/app-encryptedRelease-mapping.txt.gz.enc" \
-            | gzip -d > "$encrypted_mapping"
+            -out "$encrypted_mapping"
           test -s "$encrypted_mapping"
+          gzip -t "$encrypted_mapping"
 
           apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
           test -x "$apksigner"
